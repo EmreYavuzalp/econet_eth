@@ -28,8 +28,10 @@
 #include <linux/seq_file.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
+#include <linux/tcp.h>
 #include <linux/unaligned.h>
 #include <net/flow_offload.h>
+#include <net/net_namespace.h>
 #include <net/pkt_cls.h>
 
 #include "econet_eth_pvt.h"
@@ -237,36 +239,15 @@ en75_flow_tuple_from_skb(struct en75_flow_tuple *t, struct sk_buff *skb,
  * nf_flow_table_offload encodes the new MAC addresses as four fixed actions
  * whose value/mask are host u32s laid out for a LITTLE-ENDIAN CPU (e.g. for
  * dst[4:6] it does `val = val16; mask = ~0x0000ffff`). The upstream mtk
- * byte-copy only reproduces that on LE; on this big-endian MIPS the two
+ * byte-copy only reproduces that on LE; on big-endian MIPS (EN751221) the two
  * 2-byte halves (dst MAC[4:6] and src MAC[0:2]) came out zero, leaving a bogus
  * next-hop MAC so bound flows never forwarded. Decode each action by its mask
- * and place the correct native bytes explicitly. (BE target only: this driver
- * is EN751221-specific, always big-endian.)
+ * on BE and use the native LE byte copy on LE (EN7528).
  */
 static void
 en75_flow_offload_mangle_eth(const struct flow_action_entry *act, void *eth)
 {
-	if (!IS_ENABLED(CONFIG_CPU_BIG_ENDIAN)) {
-		/*
-		 * Little-endian (EN7528): the encoding matches the CPU, so the
-		 * upstream mtk_flow_offload_mangle_eth() byte copy is right.
-		 */
-		const void *src = &act->mangle.val;
-		void *dest = eth + act->mangle.offset;
-
-		if (act->mangle.offset > 8)
-			return;
-
-		if (act->mangle.mask == 0xffff) {
-			src += 2;
-			dest += 2;
-		}
-
-		memcpy(dest, src, act->mangle.mask ? 2 : 4);
-		return;
-	}
-
-	{
+	if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN)) {
 		const u8 *vb = (const u8 *)&act->mangle.val;
 		u8 *e = (u8 *)eth;
 
@@ -293,6 +274,23 @@ en75_flow_offload_mangle_eth(const struct flow_action_entry *act, void *eth)
 			WARN_ON_ONCE(1);
 			break;
 		}
+	} else {
+		/*
+		 * Little-endian (EN7528): the encoding matches the CPU, so the
+		 * upstream mtk_flow_offload_mangle_eth() byte copy is right.
+		 */
+		const void *src = &act->mangle.val;
+		void *dest = eth + act->mangle.offset;
+
+		if (act->mangle.offset > 8)
+			return;
+
+		if (act->mangle.mask == 0xffff) {
+			src += 2;
+			dest += 2;
+		}
+
+		memcpy(dest, src, act->mangle.mask ? 2 : 4);
 	}
 }
 
@@ -431,10 +429,61 @@ en75_ppe_offload_replace(struct en75_ppe *ppe, struct flow_cls_offload *f)
 		return -EOPNOTSUPP;
 	}
 
-	/* The flowtable always tags the rule with the ingress meta key. */
-	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
+	/*
+	 * Validate the ingress device from META: this PPE engine only commits
+	 * flows arriving on GDM1 (directly or via an MT7530 DSA user port /
+	 * stacked VLAN). Rejecting other ingress interfaces prevents unrelated
+	 * flowtable members (e.g. GDM2 or Wi-Fi) from installing 5-tuple FOE
+	 * entries on GDM1's PPE.
+	 */
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
+		struct flow_match_meta match;
+		struct net_device *idev;
+		bool idev_ok = false;
+
+		flow_rule_match_meta(rule, &match);
+		if (match.mask->ingress_ifindex != 0xffffffff ||
+		    match.mask->ingress_iftype || match.mask->l2_miss) {
+			ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
+			return -EOPNOTSUPP;
+		}
+
+		rcu_read_lock();
+		idev = dev_get_by_index_rcu(&init_net,
+					    match.key->ingress_ifindex);
+		if (idev) {
+			while (is_vlan_dev(idev))
+				idev = vlan_dev_real_dev(idev);
+			en75_flow_get_dsa_port(&idev);
+			idev_ok = (idev == en75_get_port(ppe->eth,
+							 ETX_FPORT_GDM1));
+		}
+		rcu_read_unlock();
+
+		if (!idev_ok) {
+			ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
+			return -EOPNOTSUPP;
+		}
+	} else {
 		ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
 		return -EOPNOTSUPP;
+	}
+
+	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_TCP)) {
+		__be16 fin_rst = cpu_to_be16(be32_to_cpu(TCP_FLAG_FIN |
+							 TCP_FLAG_RST) >> 16);
+		struct flow_match_tcp match;
+
+		flow_rule_match_tcp(rule, &match);
+		/*
+		 * Hardware PPE natively punts TCP FIN/RST packets to CPU;
+		 * reject any other TCP flag match that FOE cannot enforce.
+		 */
+		if ((match.key->flags & match.mask->flags) ||
+		    (match.mask->flags & ~fin_rst)) {
+			ppe->diag[EN75_DIAG_REPL_REJ_BASIC]++;
+			return -EOPNOTSUPP;
+		}
 	}
 
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
@@ -773,14 +822,14 @@ static bool en75_ppe_slot_matches(struct en75_ppe *ppe, u32 i,
 }
 
 /* True if live FOE slot @i still holds @want in BIND state. */
-bool en75_ppe_slot_owned(struct en75_ppe *ppe, u32 i,
-			 const struct en75_foe_entry *want)
+static bool en75_ppe_slot_owned(struct en75_ppe *ppe, u32 i,
+				const struct en75_foe_entry *want)
 {
 	return en75_ppe_slot_tuple_matches(ppe, i, want, EN75_FOE_STATE_BIND);
 }
 
 /* True if slot @i does not hold an active BIND entry. */
-bool en75_ppe_slot_reusable(struct en75_ppe *ppe, u32 i)
+static bool en75_ppe_slot_reusable(struct en75_ppe *ppe, u32 i)
 {
 	u32 ib1;
 

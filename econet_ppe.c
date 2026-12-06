@@ -154,7 +154,6 @@ struct en75_ppe *en75_ppe_init(struct en75_eth *eth, void __iomem *base,
 		return ERR_PTR(-ENOMEM);
 	}
 
-	ppe->test_hash = ~0u;
 	spin_lock_init(&ppe->foe_lock);
 	mutex_init(&ppe->offload_mutex);
 	en75_ppe_debugfs_init(ppe, debugfs_root);
@@ -264,12 +263,13 @@ int en75_ppe_start(struct en75_ppe *ppe)
 	ppe_w32(ppe, EN75_PPE_GLO_CFG, val);
 
 	/*
-	 * Default CPU port for punted (unbound / miss) traffic. Vendor writes
-	 * 0x500 here from three separate code paths (SetGdmaFwd / force-port);
-	 * we previously wrote 0, which also selected the CPU but did not match
-	 * the vendor's PSE egress port encoding used when a bound flow hits.
+	 * Default destination fport (X) for punted/miss traffic per origin
+	 * fport (Y): EN75_PPE_DEFAULT_CPU_PORT |= X << (Y * 4). Zero routes
+	 * all origins to ETX_FPORT_QDMA0_CPU; route GDM2 misses to
+	 * ETX_FPORT_QDMA1_CPU (0x500) to match the dual-QDMA CPU split.
 	 */
-	ppe_w32(ppe, EN75_PPE_DEFAULT_CPU_PORT, 0x500);
+	ppe_w32(ppe, EN75_PPE_DEFAULT_CPU_PORT,
+		ETX_FPORT_QDMA1_CPU << (ETX_FPORT_GDM2 * 4));
 
 	ret = ppe_wait_busy(ppe);
 	if (ret) {
