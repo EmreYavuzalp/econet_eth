@@ -171,6 +171,7 @@ static int en75_ppe_foe_slot_open(struct inode *inode, struct file *file)
 }
 
 static const struct file_operations en75_ppe_foe_slot_fops = {
+	.owner		= THIS_MODULE,
 	.open		= en75_ppe_foe_slot_open,
 	.read		= seq_read,
 	.write		= en75_ppe_foe_slot_write,

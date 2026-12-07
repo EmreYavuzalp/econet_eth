@@ -433,10 +433,18 @@ static int en75_probe(struct platform_device *pdev)
 			en75_ppe_stop(eth->ppe);
 			eth->ppe = NULL;
 		} else {
-			for (i = 0; i < ARRAY_SIZE(eth->ports); i++)
-				if (eth->ports[i])
-					en75_port_enable_ppe_fwd(eth->ports[i],
-								 eth->ppe);
+			struct net_device *gdm1 = en75_get_port(&eth->pub,
+								ETX_FPORT_GDM1);
+
+			/*
+			 * Only route GDM1 through the PPE for now: offload_replace()
+			 * only supports GDM1 ingress/egress, and leaving GDM2 (GPON)
+			 * on the normal software forwarding path avoids any risk of
+			 * interfering with GPON until TX-time GEM-port offload is
+			 * implemented.
+			 */
+			if (gdm1)
+				en75_port_enable_ppe_fwd(gdm1, eth->ppe);
 		}
 	}
 

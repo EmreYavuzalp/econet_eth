@@ -190,6 +190,6 @@ int en75_foe_entry_set_vlan(struct en75_foe_entry *entry, int vid);
 int en75_foe_entry_set_dsa(struct en75_foe_entry *entry, int port);
 int en75_foe_entry_set_queue(struct en75_foe_entry *entry, int queue);
 int en75_foe_entry_set_pppoe(struct en75_foe_entry *entry, int sid);
-u32 en75_foe_entry_hash(struct en75_foe_entry *entry);
+u32 en75_foe_entry_hash(const struct en75_foe_entry *entry);
 
 #endif /* ECONET_FOE_H */

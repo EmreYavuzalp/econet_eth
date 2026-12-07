@@ -245,7 +245,9 @@ u16 en75_ppe_timestamp(struct en75_ppe *ppe);
 /* nf_flowtable / TC flower offload (econet_ppe_offload.c). */
 int en75_ppe_offload_init(struct en75_ppe *ppe);
 void en75_ppe_offload_deinit(struct en75_ppe *ppe);
-int en75_ppe_offload_cmd(struct en75_ppe *ppe, struct flow_cls_offload *cls);
+struct net;
+int en75_ppe_offload_cmd(struct en75_ppe *ppe, struct net *net,
+			 struct flow_cls_offload *cls);
 
 /**
  * en75_ppe_offload_rx_commit() - bind a pending offloaded flow using the slot

@@ -464,7 +464,7 @@ static int en75_setup_tc_block_cb(enum tc_setup_type type, void *type_data,
 	if (type != TC_SETUP_CLSFLOWER || IS_ERR_OR_NULL(port->ppe))
 		return -EOPNOTSUPP;
 
-	return en75_ppe_offload_cmd(port->ppe, type_data);
+	return en75_ppe_offload_cmd(port->ppe, dev_net(dev), type_data);
 }
 
 static int en75_setup_tc_block(struct net_device *dev,

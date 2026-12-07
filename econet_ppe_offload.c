@@ -393,7 +393,8 @@ static int en75_flow_get_dsa_port(struct net_device **dev)
 }
 
 static int
-en75_ppe_offload_replace(struct en75_ppe *ppe, struct flow_cls_offload *f)
+en75_ppe_offload_replace(struct en75_ppe *ppe, struct net *net,
+			 struct flow_cls_offload *f)
 {
 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
 	struct en75_flow_data data = {};
@@ -449,8 +450,7 @@ en75_ppe_offload_replace(struct en75_ppe *ppe, struct flow_cls_offload *f)
 		}
 
 		rcu_read_lock();
-		idev = dev_get_by_index_rcu(&init_net,
-					    match.key->ingress_ifindex);
+		idev = dev_get_by_index_rcu(net, match.key->ingress_ifindex);
 		if (idev) {
 			while (is_vlan_dev(idev))
 				idev = vlan_dev_real_dev(idev);
@@ -756,8 +756,9 @@ en75_ppe_offload_replace(struct en75_ppe *ppe, struct flow_cls_offload *f)
 		return err;
 	}
 
-	err = rhashtable_insert_fast(&ppe->tuple_table, &entry->tuple_node,
-				     en75_tuple_ht_params);
+	err = rhashtable_lookup_insert_fast(&ppe->tuple_table,
+					    &entry->tuple_node,
+					    en75_tuple_ht_params);
 	if (err < 0) {
 		rhashtable_remove_fast(&ppe->flow_table, &entry->node,
 				       en75_flow_ht_params);
@@ -938,33 +939,6 @@ en75_ppe_offload_stats(struct en75_ppe *ppe, struct flow_cls_offload *f)
  * correctly - the full scan below remains the safety net for exactly that
  * case, and for any other genuinely unexpected descriptor.
  */
-/*
- * The engine's FOE hash for IPv4, verified on hardware against the engine's
- * own learned UNBIND slots (30/30 exact). It returns the descriptor-scaled
- * value (real_slot * 5/2), so the live table index is that * 2 / 5. Inputs are
- * the host-order orig tuple, exactly as staged in entry->foe:
- *   s1 = ports, s3 = dest_ip, s6 = src_ip
- *   s7 = (~s1 & s6) | (s3 & s1)
- *   s2 = (s1 ^ s3 ^ s6) ^ ror32(s7, 24)
- *   fold = (s2 & 0x1fff) ^ ((s2 >> 13) & 0x1fff) ^ (s2 >> 26)
- *   slot = ((fold & 0x1fff) << 1) * 2 / 5
- * This places the BIND at the exact slot the engine searches, with no
- * descriptor hint and no table scan, so it works for every flow (not just the
- * ~40% the 14-bit descriptor field could address) and beats the engine's own
- * FORWARD_BUILD auto-bind to the slot.
- */
-static u32 en75_ppe_ipv4_hash_slot(const struct en75_foe_entry *want)
-{
-	u32 s1 = want->ipv4.orig.ports;
-	u32 s3 = want->ipv4.orig.dest_ip;
-	u32 s6 = want->ipv4.orig.src_ip;
-	u32 s7 = ((~s1) & s6) | (s3 & s1);
-	u32 s2 = (s1 ^ s3 ^ s6) ^ ((s7 >> 24) | (s7 << 8));	/* ^ ror32(s7,24) */
-	u32 fold = ((s2 & 0x1fff) ^ ((s2 >> 13) & 0x1fff) ^ (s2 >> 26)) & 0x1fff;
-
-	return ((fold << 1) * 2) / 5;
-}
-
 static int en75_ppe_find_engine_slot(struct en75_ppe *ppe,
 				     const struct en75_foe_entry *want,
 				     u32 hw_slot)
@@ -987,7 +961,7 @@ static int en75_ppe_find_engine_slot(struct en75_ppe *ppe,
 	 */
 	if (type == EN75_PPE_PKT_TYPE_IPV4_HNAPT ||
 	    type == EN75_PPE_PKT_TYPE_IPV4_ROUTE) {
-		i = en75_ppe_ipv4_hash_slot(want);
+		i = en75_foe_entry_hash(want);
 		if (en75_ppe_slot_reusable(ppe, i))
 			return (int)i;
 	}
@@ -1080,7 +1054,8 @@ void en75_ppe_offload_rx_commit(struct en75_ppe *ppe, struct sk_buff *skb,
 	rcu_read_unlock();
 }
 
-int en75_ppe_offload_cmd(struct en75_ppe *ppe, struct flow_cls_offload *cls)
+int en75_ppe_offload_cmd(struct en75_ppe *ppe, struct net *net,
+			 struct flow_cls_offload *cls)
 {
 	int err;
 
@@ -1094,7 +1069,7 @@ int en75_ppe_offload_cmd(struct en75_ppe *ppe, struct flow_cls_offload *cls)
 	}
 	switch (cls->command) {
 	case FLOW_CLS_REPLACE:
-		err = en75_ppe_offload_replace(ppe, cls);
+		err = en75_ppe_offload_replace(ppe, net, cls);
 		break;
 	case FLOW_CLS_DESTROY:
 		err = en75_ppe_offload_destroy(ppe, cls);
@@ -1135,7 +1110,7 @@ static int en75_setup_indr_block_cb(enum tc_setup_type type, void *type_data,
 	if (type != TC_SETUP_CLSFLOWER)
 		return -EOPNOTSUPP;
 
-	return en75_ppe_offload_cmd(priv->ppe, type_data);
+	return en75_ppe_offload_cmd(priv->ppe, dev_net(priv->dev), type_data);
 }
 
 static struct en75_indr_priv *

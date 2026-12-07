@@ -319,12 +319,14 @@ int en75_foe_entry_set_pppoe(struct en75_foe_entry *entry, int sid)
 /**
  * en75_foe_entry_hash() - FOE table index for an entry.
  *
- * Reproduces the vendor/mainline v1 hash so a flow lands in the same bucket
- * the engine searches for its packets. Only the original (ingress) tuple
- * participates. With hash_offset 2 the low bit selects one of two slots that
- * share a bucket.
+ * Reproduces the EcoNet EN751221/EN7528 hardware PPE hash (verified 30/30
+ * against hardware-learned UNBIND slots on live IPv4 flows) so a flow lands
+ * in the exact slot the engine searches. Only the original (ingress) tuple
+ * participates. Unlike mainline MT7621 (16-bit fold), the EcoNet engine folds
+ * the mixed 32-bit value to 13 bits and scales by 2/5 to convert the
+ * 32-byte-unit descriptor index into an 80-byte FOE table slot.
  */
-u32 en75_foe_entry_hash(struct en75_foe_entry *entry)
+u32 en75_foe_entry_hash(const struct en75_foe_entry *entry)
 {
 	u32 hv1, hv2, hv3, hash;
 
@@ -352,9 +354,7 @@ u32 en75_foe_entry_hash(struct en75_foe_entry *entry)
 	hash = (hv1 & hv2) | ((~hv1) & hv3);
 	hash = (hash >> 24) | ((hash & 0xffffff) << 8);
 	hash ^= hv1 ^ hv2 ^ hv3;
-	hash ^= hash >> 16;
-	hash <<= ffs(EN75_PPE_HASH_OFFSET) - 1;
-	hash &= EN75_PPE_ENTRIES - 1;
+	hash = ((hash & 0x1fff) ^ ((hash >> 13) & 0x1fff) ^ (hash >> 26)) & 0x1fff;
 
-	return hash;
+	return ((hash << (ffs(EN75_PPE_HASH_OFFSET) - 1)) * 2) / 5;
 }
